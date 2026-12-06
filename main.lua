@@ -80,6 +80,15 @@ local function location(path)
 	return mount and ("gvfs:" .. mount) or nil
 end
 
+--- MTP has no server-side rename of a directory. The responder re-creates the
+--- object, and afterwards the children are still listed but every read fails
+--- with "Could not get file from device" (observed with a DBI MTP responder).
+--- So directories on MTP are moved as copy + delete, unlike files.
+local function is_mtp(path)
+	local loc = location(path)
+	return loc ~= nil and loc:match("^gvfs:mtp:") ~= nil
+end
+
 --- `uri:` field from `gio info` for the given path, or nil.
 local function gio_uri_of(path)
 	local out = Command("gio"):arg { "info", "-a", "standard::name", path }:output()
@@ -118,8 +127,13 @@ local function to_uri(path)
 	return (base:gsub("/+$", "")) .. percent_encode(sub)
 end
 
+--- Last non-empty line of a command's output, bounded for use in notifications.
 local function last_line(s)
-	return (s:gsub("%s+$", ""))
+	local line = (s:gsub("%s+$", "")):match("([^\r\n]+)$") or ""
+	if #line > 200 then
+		line = line:sub(1, 200) .. "…"
+	end
+	return line
 end
 
 local function run_ok(program, args)
@@ -127,8 +141,10 @@ local function run_ok(program, args)
 	return out ~= nil and out.status.success
 end
 
+--- `test -e` follows links, so a dangling symlink reads as absent. Treat it as
+--- present: it can be pasted (as a link) and it owns its name in the destination.
 local function exists(path)
-	return run_ok("test", { "-e", path })
+	return run_ok("test", { "-e", path }) or run_ok("test", { "-L", path })
 end
 
 local function is_dir(path)
@@ -157,8 +173,11 @@ end
 --- List a directory through the FUSE view: `find` yields type and name pairs.
 --- Returns an array of `{ name, kind }` where kind is `d`, `l` or anything else
 --- for regular entries, or nil plus an error message.
+--- The trailing slash matters: with `-P` (no follow) `find` on a symlinked
+--- directory lists nothing at all, while a trailing slash makes it dereference,
+--- which is what `walk` promises for links to directories.
 local function list_dir(path)
-	local args = { "-P", path, "-mindepth", "1", "-maxdepth", "1", "-printf", "%y\\0%f\\0" }
+	local args = { "-P", path .. "/", "-mindepth", "1", "-maxdepth", "1", "-printf", "%y\\0%f\\0" }
 	local out = Command("find"):arg(args):output()
 	if not out then
 		return nil, "failed to spawn find"
@@ -179,13 +198,13 @@ local function list_dir(path)
 end
 
 --- One short `gio` call (mkdir/remove/move).
-local function exec(args, ctx)
+local function exec(args)
 	local out, err = Command("gio"):arg(args):output()
 	if not out then
 		return false, tostring(err or "failed to spawn gio")
 	end
 	if not out.status.success then
-		local msg = (out.stderr or ""):gsub("%s+$", "")
+		local msg = last_line(out.stderr or "")
 		if msg == "" then
 			msg = ("gio %s exited with code %s"):format(args[1], tostring(out.status.code))
 		end
@@ -231,23 +250,35 @@ local function stream(args, ctx)
 	return true
 end
 
+local function copy_chunk(sources, dest, ctx, preserve)
+	local args = { "copy", "-p" }
+	if preserve then
+		args[#args + 1] = "--preserve"
+	end
+	for _, src in ipairs(sources) do
+		args[#args + 1] = src
+	end
+	args[#args + 1] = dest
+	return stream(args, ctx)
+end
+
 --- `gio copy SRC... DEST_DIR`, chunked so arg lists stay bounded.
---- `--preserve` is dropped for the rest of the run if the backend rejects it.
+--- `--preserve` is dropped for the rest of the run if a chunk rejects it, and only
+--- that chunk is retried, so already transferred files are not copied twice.
 local function copy_into(sources, dest, ctx)
 	for i = 1, #sources, CHUNK do
-		local args = { "copy", "-p" }
-		if ctx.preserve then
-			args[#args + 1] = "--preserve"
-		end
+		local chunk = {}
 		for j = i, math.min(i + CHUNK - 1, #sources) do
-			args[#args + 1] = sources[j]
+			chunk[#chunk + 1] = sources[j]
 		end
-		args[#args + 1] = dest
 
-		local ok, err = stream(args, ctx)
+		local ok, err = copy_chunk(chunk, dest, ctx, ctx.preserve)
 		if not ok and ctx.preserve then
 			ctx.preserve = false
-			return copy_into(sources, dest, ctx)
+			if not copy_chunk(chunk, dest, ctx, false) then
+				return false, err -- report the first failure, the retry explains nothing extra
+			end
+			ok = true
 		end
 		if not ok then
 			return false, err
@@ -256,7 +287,7 @@ local function copy_into(sources, dest, ctx)
 	return true
 end
 
-local function run(prefix, items, ctx)
+local function run(prefix, items)
 	for i = 1, #items, CHUNK do
 		local args = {}
 		for _, a in ipairs(prefix) do
@@ -266,7 +297,7 @@ local function run(prefix, items, ctx)
 			args[#args + 1] = items[j]
 		end
 
-		local ok, err = exec(args, ctx)
+		local ok, err = exec(args)
 		if not ok then
 			return false, err
 		end
@@ -307,12 +338,12 @@ end
 
 local function new_plan()
 	local plan = { dirs = {}, batches = {}, order = {}, links = {}, renamed = {} }
-	local seen_dir, seen_batch = {}, {}
+	local seen_dir = {}
 
-	function plan.add_dir(uri)
+	function plan.add_dir(path, uri)
 		if not seen_dir[uri] then
 			seen_dir[uri] = true
-			plan.dirs[#plan.dirs + 1] = uri
+			plan.dirs[#plan.dirs + 1] = { path = path, uri = uri }
 		end
 	end
 
@@ -327,13 +358,14 @@ local function new_plan()
 	end
 
 	--- Symlinks: tried as links first, dereferenced if the backend can't hold them.
-	function plan.add_link(src_uri, dst_uri)
-		plan.links[#plan.links + 1] = { src_uri, dst_uri }
+	--- `name` is the raw source basename, needed to address the staged copy.
+	function plan.add_link(src_uri, dst_uri, name)
+		plan.links[#plan.links + 1] = { src_uri, dst_uri, name }
 	end
 
 	--- Copies that need an explicit destination path (renamed top-level items).
-	function plan.add_renamed(src_uri, dst_uri)
-		plan.renamed[#plan.renamed + 1] = { src_uri, dst_uri }
+	function plan.add_renamed(src_uri, dst_uri, name)
+		plan.renamed[#plan.renamed + 1] = { src_uri, dst_uri, name }
 	end
 
 	function plan.files()
@@ -347,12 +379,32 @@ local function new_plan()
 	return plan
 end
 
+--- Identity of a directory with symlinks resolved, used to break symlink loops.
+local function dir_identity(path)
+	local out = Command("stat"):arg { "-L", "-c", "%d:%i", path }:output()
+	if not out or not out.status.success then
+		return nil
+	end
+	return (out.stdout:gsub("%s+$", ""))
+end
+
 --- Recursively walk `src_path` and append work items to the plan.
 --- `fresh` means the destination directory does not exist yet, so its children
 --- cannot exist either and the existence probe can be skipped.
 --- Symlinks to directories are dereferenced (GVFS backends such as MTP cannot
 --- store links); symlinks to files are copied as links when possible.
-local function walk(src_path, dst_path, plan, fresh)
+--- `seen` is the set of directories on the current walk path (an ancestor
+--- stack): a link to an ancestor would otherwise be walked forever, while a
+--- second link to an already copied sibling is legitimate and just copies twice.
+local function walk(src_path, dst_path, plan, fresh, seen)
+	local id = dir_identity(src_path)
+	if id then
+		if seen[id] then
+			return false, "symlink loop at " .. src_path
+		end
+		seen[id] = true
+	end
+
 	local entries, err = list_dir(src_path)
 	if not entries then
 		return false, ("can't read %s: %s"):format(src_path, tostring(err))
@@ -373,9 +425,9 @@ local function walk(src_path, dst_path, plan, fresh)
 					if not uri then
 						return false, "can't resolve GIO URI: " .. dst
 					end
-					plan.add_dir(uri)
+					plan.add_dir(dst, uri)
 				end
-				local ok, werr = walk(src, dst, plan, created)
+				local ok, werr = walk(src, dst, plan, created, seen)
 				if not ok then
 					return false, werr
 				end
@@ -389,12 +441,15 @@ local function walk(src_path, dst_path, plan, fresh)
 					if not target_uri then
 						return false, "can't resolve GIO URI: " .. dst
 					end
-					plan.add_link(src_uri, target_uri)
+					plan.add_link(src_uri, target_uri, name)
 				else
 					plan.add_file(src_uri, dst_uri)
 				end
 			end
 		end
+	end
+	if id then
+		seen[id] = nil
 	end
 	return true
 end
@@ -438,20 +493,20 @@ local function collect_delete(path, depth, files, dirs, max_depth)
 end
 
 --- `gio remove` is not recursive, so the tree is deleted leaf-first.
-local function delete_tree(path, ctx)
+local function delete_tree(path)
 	local files, dirs, max_depth = {}, {}, { value = 0 }
 	local ok, err = collect_delete(path, 0, files, dirs, max_depth)
 	if not ok then
 		return false, err
 	end
 
-	ok, err = run({ "remove", "-f" }, files, ctx)
+	ok, err = run({ "remove", "-f" }, files)
 	if not ok then
 		return false, err
 	end
 	for depth = max_depth.value, 0, -1 do
 		if dirs[depth] then
-			ok, err = run({ "remove", "-f" }, dirs[depth], ctx)
+			ok, err = run({ "remove", "-f" }, dirs[depth])
 			if not ok then
 				return false, err
 			end
@@ -460,13 +515,62 @@ local function delete_tree(path, ctx)
 	return true
 end
 
+--- `gio copy` always keeps the source name, so a copy that has to land under a
+--- different name is staged in a private temp directory and moved into place:
+--- copying straight into the destination would overwrite the very entry the new
+--- name is being created for.
+local function staged_copy(src_uri, name, dst_uri, dest_path, ctx)
+	local tmp = dest_path .. "/.gio-paste-tmp-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000))
+	local tmp_uri = to_uri(tmp)
+	if not tmp_uri then
+		return false, "can't resolve GIO URI: " .. tmp
+	end
+
+	-- The staged file keeps the source name. Its URI is built in path space, so
+	-- `to_uri` percent-encodes the name: gluing a raw name onto a URI truncates it
+	-- at `#` and breaks on `%`.
+	local child_uri = to_uri(tmp .. "/" .. name)
+	if not child_uri then
+		return false, "can't resolve GIO URI: " .. tmp .. "/" .. name
+	end
+
+	local ok, err = exec({ "mkdir", "-p", tmp_uri })
+	if ok then
+		ok, err = copy_into({ src_uri }, tmp_uri, ctx)
+	end
+	if ok then
+		ok, err = exec({ "move", child_uri, dst_uri })
+	end
+	if not ok then
+		-- `gio remove` is not recursive: a leftover staged file would block the
+		-- cleanup of the temp directory below.
+		exec({ "remove", "-f", child_uri })
+	end
+	exec({ "remove", "-f", tmp_uri })
+	return ok, err
+end
+
 --- Execute one planned item: directories, then file batches, then links.
 local function execute(item, ctx)
 	local plan = item.plan
 
-	local ok, err = run({ "mkdir", "-p" }, plan.dirs, ctx)
+	local dirs = {}
+	for _, d in ipairs(plan.dirs) do
+		dirs[#dirs + 1] = d.uri
+	end
+	local ok, err = run({ "mkdir", "-p" }, dirs)
 	if not ok then
-		return false, err
+		-- `gio mkdir -p` fails when the final component already exists, so a batch
+		-- can fail for a benign reason: re-check every directory and create the
+		-- ones that are really missing.
+		for _, d in ipairs(plan.dirs) do
+			if not exists(d.path) then
+				ok, err = exec({ "mkdir", "-p", d.uri })
+				if not ok then
+					return false, err
+				end
+			end
+		end
 	end
 
 	for _, dst in ipairs(plan.order) do
@@ -477,33 +581,18 @@ local function execute(item, ctx)
 	end
 
 	for _, pair in ipairs(plan.renamed) do
-		-- `gio copy` always keeps the source name, so a renamed copy is staged in
-		-- a private temp directory first: copying straight into the destination
-		-- would overwrite the very file the new name is being created for.
-		local tmp = item.dest_path .. "/.gio-paste-tmp-" .. tostring(os.time()) .. "-" .. tostring(math.random(100000))
-		local tmp_uri = to_uri(tmp)
-		if not tmp_uri then
-			return false, "can't resolve GIO URI: " .. tmp
-		end
-
-		ok, err = exec({ "mkdir", "-p", tmp_uri }, ctx)
-		if ok then
-			ok, err = copy_into({ pair[1] }, tmp_uri, ctx)
-		end
-		if ok then
-			ok, err = exec({ "move", (tmp_uri:gsub("/+$", "") .. "/" .. basename(pair[1])), pair[2] }, ctx)
-		end
-		exec({ "remove", "-f", tmp_uri }, ctx)
+		ok, err = staged_copy(pair[1], pair[3], pair[2], item.dest_path, ctx)
 		if not ok then
 			return false, err
 		end
 	end
 
 	for _, pair in ipairs(plan.links) do
-		ok, err = exec({ "copy", "-P", pair[1], pair[2] }, ctx)
+		ok, err = exec({ "copy", "-P", pair[1], pair[2] })
 		if not ok then
-			-- Backend without symlink support: copy the dereferenced target.
-			ok, err = copy_into({ pair[1] }, (pair[2]:gsub("/[^/]+$", "")), ctx)
+			-- Backend without symlink support: copy the dereferenced target, staged
+			-- so that a renamed destination keeps the name it was given.
+			ok, err = staged_copy(pair[1], pair[3], pair[2], item.dest_path, ctx)
 		end
 		if not ok then
 			return false, err
@@ -519,7 +608,10 @@ end
 --- when its own stat changes (`Entries::revalidate`), and GVFS backends such as
 --- MTP keep the directory mtime/size frozen. So the new top-level entries are
 --- injected as a `FilesOp::Upsert` patch instead.
-local function upsert_listing(dest_path, known)
+--- `known` is the listing from before the run, `touched` the names this run
+--- created or overwrote: an overwritten file keeps its name, so a `known` test
+--- alone would leave its stale size and mtime behind.
+local function upsert_listing(dest_path, known, touched)
 	local entries = fs.read_dir(Url(dest_path), { resolve = true })
 	if not entries then
 		return
@@ -529,7 +621,7 @@ local function upsert_listing(dest_path, known)
 	for i = 1, #entries do
 		local file = entries[i]
 		local name = tostring(file.name)
-		if name ~= "" and not known[name] then
+		if name ~= "" and (touched[name] or not known[name]) then
 			files[Path.os(name)] = file
 			any = true
 		end
@@ -578,14 +670,15 @@ function M:entry(job)
 	function ctx.tick()
 		ctx.done = ctx.done + 1
 		if ctx.done % ctx.step == 0 or ctx.done == ctx.total then
-			notify("info", ctx.title, ("%d/%d files (%d%%)"):format(ctx.done, ctx.total, math.floor(ctx.done * 100 / math.max(ctx.total, 1))))
+			local done = math.min(ctx.done, ctx.total) -- a retried chunk counts twice
+			notify("info", ctx.title, ("%d/%d files (%d%%)"):format(done, ctx.total, math.floor(done * 100 / math.max(ctx.total, 1))))
 		end
 	end
 
 	-- Phase 1: plan everything, so the total file count is known up front.
 	notify("info", title, ("%d item(s) -> %s"):format(#sources, dest_path))
 
-	local items, taken = {}, {}
+	local items, taken, touched = {}, {}, {}
 	for _, src_path in ipairs(sources) do
 		local ok, err = (function()
 			if not exists(src_path) then
@@ -608,8 +701,14 @@ function M:entry(job)
 				return false, "can't resolve GIO URI: " .. target
 			end
 			taken[target] = true
+			touched[target_name] = true
 
-			if state.cut and not force and location(src_path) == location(dest_path) then
+			if
+				state.cut
+				and not force
+				and location(src_path) == location(dest_path)
+				and not (src_is_dir and is_mtp(src_path))
+			then
 				items[#items + 1] = { src = src_path, move = target_uri }
 				return true
 			end
@@ -619,18 +718,18 @@ function M:entry(job)
 			if src_is_dir then
 				local created = not exists(target)
 				if created then
-					plan.add_dir(target_uri)
+					plan.add_dir(target, target_uri)
 				end
-				local wok, werr = walk(src_path, target, plan, created)
+				local wok, werr = walk(src_path, target, plan, created, {})
 				if not wok then
 					return false, werr
 				end
 			elseif is_link(src_path) then
-				plan.add_link(src_uri, target_uri)
+				plan.add_link(src_uri, target_uri, name)
 			elseif target_name == name then
 				plan.add_file(src_uri, dest_uri)
 			else
-				plan.add_renamed(src_uri, target_uri)
+				plan.add_renamed(src_uri, target_uri, name)
 			end
 
 			items[#items + 1] = { src = src_path, plan = plan, dest_path = dest_path }
@@ -653,7 +752,7 @@ function M:entry(job)
 	for _, item in ipairs(items) do
 		local ok, err
 		if item.move then
-			ok, err = exec({ "move", to_uri(item.src), item.move }, ctx)
+			ok, err = exec({ "move", to_uri(item.src), item.move })
 			if ok then
 				done = done + 1
 			end
@@ -662,9 +761,9 @@ function M:entry(job)
 			if ok and state.cut then
 				local dok, derr
 				if is_dir(item.src) then
-					dok, derr = delete_tree(item.src, ctx)
+					dok, derr = delete_tree(item.src)
 				else
-					dok, derr = run({ "remove", "-f" }, { to_uri(item.src) }, ctx)
+					dok, derr = run({ "remove", "-f" }, { to_uri(item.src) })
 				end
 				if dok then
 					done = done + 1
@@ -684,7 +783,7 @@ function M:entry(job)
 	if state.cut and #failed == 0 then
 		ya.emit("unyank", {})
 	end
-	upsert_listing(dest_path, state.names or {})
+	upsert_listing(dest_path, state.names or {}, touched)
 	ya.emit("refresh", {})
 
 	if #failed == 0 then
